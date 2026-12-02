@@ -1,7 +1,8 @@
 /** @jsxImportSource preact */
 import '@shopify/ui-extensions/preact';
 import { render } from 'preact';
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useMemo, useState } from 'preact/hooks';
+import { makeGraphQLQuery } from '../../shared/makeGraphQLQuery';
 import { updateOrdersTags } from '../../shared/shopifyOperations';
 
 // Target: admin.order-index.selection-action.render (see ./shopify.extension.toml)
@@ -9,49 +10,43 @@ export default async () => {
   render(<App />, document.body);
 };
 
+// Only items we ship ourselves go on the fiscal check (SKU like '2043^ЩУ')
+const OUR_CODE = 'ЩУ';
+
+interface LineItem {
+  id: string;
+  title: string;
+  currentQuantity: number;
+  variant?: {
+    title: string;
+    sku?: string;
+  };
+  originalUnitPriceSet: { shopMoney: { amount: string } };
+  discountedUnitPriceSet: { shopMoney: { amount: string } };
+}
+
 interface Order {
   id: string;
   name: string;
-  customer?: {
-    displayName: string;
-  };
-  lineItems: {
-    nodes: Array<{
-      id: string;
-      title: string;
-      currentQuantity: number;
-      variant?: {
-        title: string;
-        sku?: string;
-      };
-      originalUnitPriceSet: {
-        shopMoney: {
-          amount: string;
-          currencyCode: string;
-        };
-      };
-      discountedUnitPriceSet: {
-        shopMoney: {
-          amount: string;
-          currencyCode: string;
-        };
-      };
-    }>;
-  };
+  customer?: { displayName: string };
+  lineItems: { nodes: LineItem[] };
   fulfillments: Array<{
-    id: string;
-    trackingInfo: Array<{
-      number?: string;
-    }>;
+    trackingInfo: Array<{ number?: string }>;
+    fulfillmentLineItems: { nodes: Array<{ lineItem: { id: string } }> };
   }>;
   metafields: {
-    nodes: Array<{
-      id: string;
-      namespace: string;
-      key: string;
-      value: string;
-    }>;
+    nodes: Array<{ namespace: string; key: string; value: string }>;
   };
+}
+
+// Order split into what goes on the check and what stays out
+interface PreparedOrder {
+  order: Order;
+  checkItems: LineItem[];
+  otherItems: LineItem[];
+  trackingNumber: string | null;
+  skipReason: string | null;
+  total: number;
 }
 
 interface ReceiptResult {
@@ -65,209 +60,172 @@ interface ReceiptResult {
   details?: string;
 }
 
+const supplierCode = (sku?: string) => {
+  const parts = (sku || '').split('^');
+  return parts.length > 1 ? parts[parts.length - 1].trim().toUpperCase() : '';
+};
+
+const formatPrice = (amount: string) => Math.round(parseFloat(amount)).toString();
+
+// Same price as sent when issuing, so preview names match the check
+const linePrice = (item: LineItem) =>
+  formatPrice(
+    item.discountedUnitPriceSet.shopMoney.amount ||
+      item.originalUnitPriceSet.shopMoney.amount
+  );
+
+const truncate = (name: string, maxLength = 40) =>
+  name.length > maxLength ? name.substring(0, maxLength) + '…' : name;
+
+// Ukrainian plural: plural(2, 'чек', 'чеки', 'чеків') -> 'чеки'
+const plural = (n: number, one: string, few: string, many: string) => {
+  const mod10 = n % 10;
+  const mod100 = n % 100;
+  if (mod10 === 1 && mod100 !== 11) return one;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return few;
+  return many;
+};
+
+const getPaymentMethod = (metafields: Order['metafields']) => {
+  const field = metafields?.nodes?.find(
+    (f) => f.namespace === 'custom' && f.key === 'payment_method'
+  );
+  return (field?.value || 'Не вказано').split(' ')[0];
+};
+
+function prepareOrder(order: Order): PreparedOrder {
+  const checkItems: LineItem[] = [];
+  const otherItems: LineItem[] = [];
+  for (const item of order.lineItems.nodes) {
+    if (item.currentQuantity <= 0) continue;
+    (supplierCode(item.variant?.sku) === OUR_CODE ? checkItems : otherItems).push(item);
+  }
+
+  // ТТН of the parcel that holds our items, never another supplier's parcel
+  const ourIds = new Set(checkItems.map((item) => item.id));
+  const ourFulfillment = order.fulfillments.find(
+    (f) =>
+      f.trackingInfo?.[0]?.number &&
+      f.fulfillmentLineItems.nodes.some((n) => ourIds.has(n.lineItem.id))
+  );
+  const trackingNumber = ourFulfillment?.trackingInfo[0].number || null;
+
+  const skipReason =
+    checkItems.length === 0
+      ? `Немає товарів ${OUR_CODE}`
+      : !trackingNumber
+        ? `Немає ТТН на посилці ${OUR_CODE}`
+        : null;
+
+  const total = checkItems.reduce(
+    (sum, item) => sum + Number(linePrice(item)) * item.currentQuantity,
+    0
+  );
+
+  return { order, checkItems, otherItems, trackingNumber, skipReason, total };
+}
+
+const ORDERS_QUERY = `query GetOrders($ids: [ID!]!) {
+  nodes(ids: $ids) {
+    ... on Order {
+      id
+      name
+      customer { displayName }
+      lineItems(first: 30) {
+        nodes {
+          id
+          title
+          currentQuantity
+          variant { title sku }
+          originalUnitPriceSet { shopMoney { amount } }
+          discountedUnitPriceSet { shopMoney { amount } }
+        }
+      }
+      fulfillments(first: 10) {
+        trackingInfo(first: 1) { number }
+        fulfillmentLineItems(first: 30) { nodes { lineItem { id } } }
+      }
+      metafields(first: 10, namespace: "custom") {
+        nodes { namespace key value }
+      }
+    }
+  }
+}`;
+
 function App() {
   const { data } = shopify;
-  const [orders, setOrders] = useState<Order[]>([]);
+  const [prepared, setPrepared] = useState<PreparedOrder[]>([]);
   const [loading, setLoading] = useState(true);
   const [processing, setProcessing] = useState(false);
   const [receiptResults, setReceiptResults] = useState<ReceiptResult[]>([]);
-  const [productVariantsCache, setProductVariantsCache] = useState<Record<string, string>>({});
-  const [variantsLoading, setVariantsLoading] = useState(false);
+  const [receiptNames, setReceiptNames] = useState<Record<string, string>>({});
+  const [namesLoading, setNamesLoading] = useState(false);
 
   const selectedIds = data?.selected?.map(({ id }) => id) || [];
+
   useEffect(() => {
     (async function getOrdersInfo() {
       if (selectedIds.length === 0) {
         setLoading(false);
         return;
       }
-
-      const getOrdersQuery = {
-        query: `query GetOrders($ids: [ID!]!) {
-          nodes(ids: $ids) {
-            ... on Order {
-              id
-              name
-              customer {
-                displayName
-              }
-              lineItems(first: 10) {
-                nodes {
-                  id
-                  title
-                  currentQuantity
-                  variant {
-                    title
-                    sku
-                  }
-                  originalUnitPriceSet {
-                    shopMoney {
-                      amount
-                      currencyCode
-                    }
-                  }
-                  discountedUnitPriceSet {
-                    shopMoney {
-                      amount
-                      currencyCode
-                    }
-                  }
-                }
-              }
-              fulfillments(first: 5) {
-                id
-                trackingInfo(first: 10) {
-                  number
-                }
-              }
-              metafields(first: 10) {
-                nodes {
-                  id
-                  namespace
-                  key
-                  value
-                }
-              }
-            }
-          }
-        }`,
-        variables: { ids: selectedIds },
-      };
-
       try {
-        const res = await fetch('shopify:admin/api/graphql.json', {
-          method: 'POST',
-          body: JSON.stringify(getOrdersQuery),
+        const res = await makeGraphQLQuery<{ nodes: (Order | null)[] }>(ORDERS_QUERY, {
+          ids: selectedIds,
         });
-
-        if (!res.ok) {
-          setLoading(false);
-          return;
-        }
-
-        const ordersData = await res.json();
-
-        // Log for debugging
-        console.log('GraphQL Response:', ordersData);
-
-        if (ordersData.errors) {
-          console.error('GraphQL Errors:', ordersData.errors);
-        }
-
-        // Filter out line items with currentQuantity of 0 (removed/refunded items)
-        const filteredOrders = (ordersData.data?.nodes || []).map((order: Order) => ({
-          ...order,
-          lineItems: {
-            nodes: order.lineItems.nodes.filter(item => item.currentQuantity > 0)
-          }
-        }));
-
-        setOrders(filteredOrders);
+        if (res.errors) console.error('GraphQL errors:', res.errors);
+        const orders = (res.data?.nodes || []).filter((o): o is Order => !!o);
+        setPrepared(orders.map(prepareOrder));
       } catch (error) {
         console.error('Error fetching orders:', error);
-        setOrders([]);
+        setPrepared([]);
       } finally {
         setLoading(false);
       }
     })();
   }, [selectedIds.join(',')]);
 
-  // Fetch variants when orders change
+  const toSend = useMemo(() => prepared.filter((p) => !p.skipReason), [prepared]);
+  const sendTotal = toSend.reduce((sum, p) => sum + p.total, 0);
+
+  // Check names per line item id, computed by the backend (only for items on the check)
   useEffect(() => {
-    if (orders.length > 0) {
-      setVariantsLoading(true);
-      fetchReceiptNames(orders).then(names => {
-        setProductVariantsCache(names);
-        setVariantsLoading(false);
-      });
-    }
-  }, [orders]);
-
-  const formatPrice = (amount: string) => {
-    return Math.round(parseFloat(amount)).toString();
-  };
-
-  // Same price as sent when issuing, so preview names match the check
-  const linePrice = (item: Order['lineItems']['nodes'][number]) =>
-    formatPrice(
-      item.discountedUnitPriceSet.shopMoney.amount ||
-      item.originalUnitPriceSet.shopMoney.amount
-    );
-
-  const formatLineItemsWithPrices = (lineItems: Order['lineItems']) => {
-    if (!lineItems?.nodes?.length) return [];
-    return lineItems.nodes.slice(0, 5);
-  };
-
-  const truncateProductName = (name: string, maxLength: number = 40) => {
-    return name.length > maxLength
-      ? name.substring(0, maxLength) + '...'
-      : name;
-  };
-
-  // Check names per line item id, computed by the backend
-  const fetchReceiptNames = async (ordersToName: Order[]): Promise<Record<string, string>> => {
-    try {
-      const response = await fetch('/receiptNames', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          orders: ordersToName.map(order => ({
-            id: order.id,
-            lineItems: order.lineItems.nodes.map(item => ({
-              id: item.id,
-              title: item.title,
-              price: linePrice(item),
-            })),
+    if (toSend.length === 0) return;
+    setNamesLoading(true);
+    fetch('/receiptNames', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        orders: toSend.map((p) => ({
+          id: p.order.id,
+          lineItems: p.checkItems.map((item) => ({
+            id: item.id,
+            title: item.title,
+            price: linePrice(item),
           })),
-        }),
-      });
-      if (!response.ok) {
-        console.log('Failed to fetch receipt names:', response.status);
-        return {};
-      }
-      const data = await response.json();
-      return data.names;
-    } catch (error) {
-      console.log('Error fetching receipt names:', error);
-      return {};
-    }
-  };
-
-
-  const getPaymentMethod = (metafields: Order['metafields']) => {
-    const paymentMethodField = metafields?.nodes?.find(
-      (field) => field.namespace === 'custom' && field.key === 'payment_method'
-    );
-    const fullPaymentMethod = paymentMethodField?.value || 'Not specified';
-    return fullPaymentMethod.split(' ')[0];
-  };
-
-  const getTrackingNumber = (fulfillments: Order['fulfillments']) => {
-    // Get the first tracking number from the first fulfillment
-    const trackingNumber = fulfillments?.[0]?.trackingInfo?.[0]?.number;
-    return trackingNumber || null;
-  };
+        })),
+      }),
+    })
+      .then((r) => (r.ok ? r.json() : { names: {} }))
+      .then((d) => setReceiptNames(d.names || {}))
+      .catch((error) => console.error('Error fetching receipt names:', error))
+      .finally(() => setNamesLoading(false));
+  }, [toSend]);
 
   const handleProcessChecks = async () => {
     setProcessing(true);
     setReceiptResults([]);
-
     try {
-      console.log('Creating Checkbox receipts for orders:', selectedIds);
-
-      // Prepare order data with tracking numbers and product variants
-      const orderData = orders.map(order => ({
-        orderId: order.id,
-        orderName: order.name,
-        trackingNumber: getTrackingNumber(order.fulfillments),
-        customer: order.customer?.displayName,
-        lineItems: order.lineItems.nodes.map(item => ({
+      const orderData = toSend.map((p) => ({
+        orderId: p.order.id,
+        orderName: p.order.name,
+        trackingNumber: p.trackingNumber,
+        customer: p.order.customer?.displayName,
+        lineItems: p.checkItems.map((item) => ({
           title: item.title,
           quantity: item.currentQuantity,
-          // Use discounted price if available, fallback to original
-          price: linePrice(item)
-        }))
+          price: linePrice(item),
+        })),
       }));
 
       const response = await fetch('/createCheckboxReceipts', {
@@ -275,143 +233,133 @@ function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ orders: orderData }),
       });
-
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}: ${response.statusText}`);
       }
 
-      const data = await response.json();
-      setReceiptResults(data.results);
+      const result = await response.json();
+      const results = result.results as ReceiptResult[];
+      setReceiptResults(results);
 
-      // Update successfully processed orders to "Завершені" stage
-      const successfulOrderIds = (data.results as ReceiptResult[])
-        .filter((r) => r.success)
-        .map((r) => r.orderId);
-
+      const successfulOrderIds = results.filter((r) => r.success).map((r) => r.orderId);
       if (successfulOrderIds.length > 0) {
-        console.log('Updating order tags to Завершені for:', successfulOrderIds);
         await updateOrdersTags({ value: 'Завершені', orderIds: successfulOrderIds });
       }
-
-      console.log('Checkbox receipts results:', data.results);
     } catch (error) {
       console.error('Error creating receipts:', error);
       setReceiptResults([
-        {
-          orderId: 'error',
-          error: error instanceof Error ? error.message : 'Unknown error',
-        },
+        { orderId: 'error', error: error instanceof Error ? error.message : 'Невідома помилка' },
       ]);
     } finally {
       setProcessing(false);
     }
   };
 
-  const orderRowColumns = '35% 25% 40%';
-  const lineItemColumns = '45% 15% 15% 25%';
+  const done = receiptResults.length > 0;
+  const successCount = receiptResults.filter((r) => r.success).length;
+
+  const buttonLabel = loading
+    ? 'Завантаження…'
+    : processing
+      ? 'Створюю чеки…'
+      : done
+        ? `Готово: ${successCount} з ${toSend.length}`
+        : toSend.length === 0
+          ? 'Немає чеків для створення'
+          : namesLoading
+            ? 'Готую назви…'
+            : `Створити ${toSend.length} ${plural(toSend.length, 'чек', 'чеки', 'чеків')} · ${sendTotal} ₴`;
+
+  const lineItemColumns = '40% 35% 10% 15%';
 
   return (
     <s-admin-action
-      heading={`Checks for ${selectedIds.length} selected order${
-        selectedIds.length === 1 ? '' : 's'
-      }`}
+      heading={`Чеки для ${selectedIds.length} ${plural(selectedIds.length, 'замовлення', 'замовлення', 'замовлень')}`}
       loading={loading}
     >
       <s-button
         slot='primary-action'
         variant='primary'
         onClick={handleProcessChecks}
-        disabled={loading || orders.length === 0 || processing || variantsLoading}
+        disabled={loading || processing || namesLoading || done || toSend.length === 0}
       >
-        {processing ? 'Processing...' : variantsLoading ? 'Loading variants...' : 'Process Checks'}
+        {buttonLabel}
       </s-button>
       <s-button slot='secondary-actions' onClick={() => shopify.close()}>
-        Close
+        Закрити
       </s-button>
 
       <s-stack direction='block' gap='base'>
-        {loading ? (
-          <s-text>Loading order details...</s-text>
-        ) : orders.length === 0 ? (
-          <s-text>No orders found</s-text>
-        ) : (
-          <s-stack direction='block' gap='base'>
-            {orders.map((order, index) => (
-              <s-stack key={order.id} direction='block' gap='small'>
-                <s-heading>{order.name}</s-heading>
+        {!loading && prepared.length === 0 && <s-text>Замовлення не знайдено</s-text>}
 
-                {/* Order Summary */}
-                <s-grid gridTemplateColumns={orderRowColumns} alignItems='center'>
-                  <s-text>{order.customer?.displayName || 'Guest'}</s-text>
-                  <s-box>
-                    <s-badge>{getPaymentMethod(order.metafields)}</s-badge>
-                  </s-box>
-                  <s-text>{getTrackingNumber(order.fulfillments) || ''}</s-text>
+        {prepared.map((p, index) => (
+          <s-stack key={p.order.id} direction='block' gap='small'>
+            <s-stack direction='inline' gap='small' alignItems='center'>
+              <s-heading>{p.order.name}</s-heading>
+              <s-text>{p.order.customer?.displayName || 'Гість'}</s-text>
+              <s-badge>{getPaymentMethod(p.order.metafields)}</s-badge>
+              {p.trackingNumber && <s-text color='subdued'>ТТН {p.trackingNumber}</s-text>}
+            </s-stack>
+
+            {p.skipReason && (
+              <s-banner tone={p.checkItems.length === 0 ? 'info' : 'warning'}>
+                ⓘ {p.skipReason} — чек не створюється
+              </s-banner>
+            )}
+
+            {p.checkItems.length > 0 && (
+              <s-stack direction='block' gap='small-200'>
+                <s-grid gridTemplateColumns={lineItemColumns}>
+                  <s-text color='subdued'>Товар</s-text>
+                  <s-text color='subdued'>У чеку</s-text>
+                  <s-text color='subdued'>К-сть</s-text>
+                  <s-text color='subdued'>Ціна</s-text>
                 </s-grid>
-
-                {/* Line Items */}
-                {formatLineItemsWithPrices(order.lineItems).map(
-                  (item, itemIndex) => {
-                    const originalPrice = formatPrice(item.originalUnitPriceSet.shopMoney.amount);
-                    const discountedPrice = formatPrice(item.discountedUnitPriceSet.shopMoney.amount);
-                    const hasDiscount = originalPrice !== discountedPrice;
-
-                    return (
-                      <s-grid key={itemIndex} gridTemplateColumns={lineItemColumns} alignItems='start'>
-                        <s-text>{truncateProductName(item.title)}</s-text>
-                        <s-text>{productVariantsCache[item.id]}</s-text>
-                        <s-box>
-                          <s-badge>{item.currentQuantity}</s-badge>
-                        </s-box>
-                        {hasDiscount ? (
-                          <s-stack direction='block' gap='small-200'>
-                            <s-text color='subdued'>was {originalPrice}</s-text>
-                            <s-box>
-                              <s-badge tone='success'>{discountedPrice}</s-badge>
-                            </s-box>
-                          </s-stack>
-                        ) : (
-                          <s-text>{originalPrice}</s-text>
-                        )}
-                      </s-grid>
-                    );
-                  }
-                )}
-                {order.lineItems.nodes.length > 5 && (
-                  <s-text>
-                    ...and {order.lineItems.nodes.length - 5} more items
-                  </s-text>
-                )}
-                {index < orders.length - 1 && <s-divider />}
+                {p.checkItems.map((item) => {
+                  const original = formatPrice(item.originalUnitPriceSet.shopMoney.amount);
+                  const price = linePrice(item);
+                  return (
+                    <s-grid key={item.id} gridTemplateColumns={lineItemColumns} alignItems='start'>
+                      <s-text>{truncate(item.title)}</s-text>
+                      <s-text>{receiptNames[item.id] || '…'}</s-text>
+                      <s-text>{item.currentQuantity}</s-text>
+                      <s-text>{original !== price ? `було ${original} → ${price}` : price}</s-text>
+                    </s-grid>
+                  );
+                })}
+                <s-text type='strong'>Сума чека: {p.total} ₴</s-text>
               </s-stack>
-            ))}
-          </s-stack>
-        )}
+            )}
 
-        {receiptResults.length > 0 && (
-          <s-section heading='Receipt Results'>
+            {p.otherItems.length > 0 && (
+              <s-text color='subdued'>
+                Не в чеку (інший постачальник):{' '}
+                {p.otherItems
+                  .map((item) => `${truncate(item.title, 30)} (${supplierCode(item.variant?.sku) || '—'})`)
+                  .join(' · ')}
+              </s-text>
+            )}
+
+            {index < prepared.length - 1 && <s-divider />}
+          </s-stack>
+        ))}
+
+        {done && (
+          <s-section heading='Результат'>
             <s-stack direction='block' gap='base'>
-              {receiptResults.map((result, index) => (
-                <s-grid key={index} gridTemplateColumns='30% 70%' alignItems='start'>
+              {receiptResults.map((result) => (
+                <s-grid key={result.orderId} gridTemplateColumns='30% 70%' alignItems='start'>
                   <s-text type='strong'>{result.orderName || result.orderId}</s-text>
                   {result.success ? (
                     <s-stack direction='block' gap='small-200'>
-                      <s-box>
-                        <s-badge tone='success'>✓ Receipt Created</s-badge>
-                      </s-box>
-                      {result.fiscalCode && (
-                        <s-text>Fiscal: {result.fiscalCode}</s-text>
-                      )}
-                      {result.ettnNumber && (
-                        <s-text>ETTN: {result.ettnNumber}</s-text>
-                      )}
+                      <s-text type='strong'>✓ Чек створено</s-text>
+                      {result.fiscalCode && <s-text>Фіскальний код: {result.fiscalCode}</s-text>}
+                      {result.ettnNumber && <s-text>ТТН: {result.ettnNumber}</s-text>}
                     </s-stack>
                   ) : (
                     <s-stack direction='block' gap='small-200'>
-                      <s-banner tone='critical'>✗ {result.error}</s-banner>
-                      {result.details && (
-                        <s-text color='subdued'>{result.details}</s-text>
-                      )}
+                      <s-banner tone='warning'>✗ {result.error}</s-banner>
+                      {result.details && <s-text color='subdued'>{result.details}</s-text>}
                     </s-stack>
                   )}
                 </s-grid>
