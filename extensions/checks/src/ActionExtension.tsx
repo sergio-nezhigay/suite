@@ -17,6 +17,7 @@ interface LineItem {
   id: string;
   title: string;
   currentQuantity: number;
+  sku?: string | null;
   variant?: {
     title: string;
     sku?: string;
@@ -65,6 +66,9 @@ const supplierCode = (sku?: string) => {
   return parts.length > 1 ? parts[parts.length - 1].trim().toUpperCase() : '';
 };
 
+// SKU saved on the order line; the variant may be deleted or changed since the sale
+const itemSku = (item: LineItem) => item.sku || item.variant?.sku;
+
 const formatPrice = (amount: string) => Math.round(parseFloat(amount)).toString();
 
 // Same price as sent when issuing, so preview names match the check
@@ -98,7 +102,7 @@ function prepareOrder(order: Order): PreparedOrder {
   const otherItems: LineItem[] = [];
   for (const item of order.lineItems.nodes) {
     if (item.currentQuantity <= 0) continue;
-    (supplierCode(item.variant?.sku) === OUR_CODE ? checkItems : otherItems).push(item);
+    (supplierCode(itemSku(item)) === OUR_CODE ? checkItems : otherItems).push(item);
   }
 
   // ТТН of the parcel that holds our items, never another supplier's parcel
@@ -136,6 +140,7 @@ const ORDERS_QUERY = `query GetOrders($ids: [ID!]!) {
           id
           title
           currentQuantity
+          sku
           variant { title sku }
           originalUnitPriceSet { shopMoney { amount } }
           discountedUnitPriceSet { shopMoney { amount } }
@@ -335,7 +340,7 @@ function App() {
               <s-text color='subdued'>
                 Не в чеку (інший постачальник):{' '}
                 {p.otherItems
-                  .map((item) => `${truncate(item.title, 30)} (${supplierCode(item.variant?.sku) || '—'})`)
+                  .map((item) => `${truncate(item.title, 30)} (${supplierCode(itemSku(item)) || '—'})`)
                   .join(' · ')}
               </s-text>
             )}
