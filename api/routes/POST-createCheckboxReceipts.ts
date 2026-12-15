@@ -105,35 +105,3 @@ Created: ${new Date().toISOString()}`;
     });
   }
 }
-
-function extractETTNFromOrder(order: any): string | null {
-  // Extract from fulfillment tracking info
-  const trackingNumber = order.fulfillments?.[0]?.trackingInfo?.[0]?.number;
-
-  if (trackingNumber) {
-    return trackingNumber;
-  }
-
-  // Fallback: check if trackingInfo is stored differently
-  const fulfillment = order.fulfillments?.[0];
-  if (fulfillment?.trackingNumber) {
-    return fulfillment.trackingNumber;
-  }
-
-  // Additional checks for different tracking number locations
-  if (fulfillment?.tracking_number) {
-    return fulfillment.tracking_number;
-  }
-
-  // Check if tracking info is stored as an array of objects
-  if (fulfillment?.trackingInfo?.length > 0) {
-    const firstTracking = fulfillment.trackingInfo[0];
-    if (firstTracking?.number) {
-      return firstTracking.number;
-    }
-    if (firstTracking?.trackingNumber) {
-      return firstTracking.trackingNumber;
-    }
-  }
-  return null;
-}
