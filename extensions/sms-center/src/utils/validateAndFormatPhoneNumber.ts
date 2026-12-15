@@ -1,8 +1,9 @@
-// Ukrainian numbers arrive as 0XXXXXXXXX, 380XXXXXXXXX, +380…, 80XXXXXXXXX
-// or bare XXXXXXXXX (customer skipped the leading 0). All map to 380 + last 9 digits.
+import { normalisePhone } from '../../../shared/phone';
+
+// 380XXXXXXXXX for the SMS API; throws when the number is not Ukrainian
 export default function validateAndFormatPhoneNumber(phone: string): string {
-  const digits = phone.replace(/\D/g, '');
-  if (/^(380|80|0)?\d{9}$/.test(digits)) return `380${digits.slice(-9)}`;
+  const formatted = normalisePhone(phone);
+  if (formatted) return formatted;
   throw new Error(
     `Invalid phone number: ${phone}. Must be in the format 380XXXXXXXXX.`
   );

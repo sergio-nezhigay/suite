@@ -10,6 +10,7 @@ import {
 } from '../../shared/shopifyOperations';
 import { fetchWithTimeout } from '../../shared/makeGraphQLQuery';
 import { SHOPIFY_APP_URL } from '../../shared/data';
+import { normalisePhone } from '../../shared/phone';
 
 type SendStep = 'sheet' | 'email' | 'warranty' | 'tagging';
 
@@ -364,8 +365,10 @@ function OrderDetails({ order, orderIndex, ordersContent }: OrderDetailsProps) {
   );
 }
 
+// Supplier sheet and message get 380XXXXXXXXX: buyers type 0XX…, 9 digits, +380…, and the sheet drops a leading 0
 function getOrderPhone(order: OrderResponse['nodes'][number]): string {
-  return order.shippingAddress.phone || order.phone || '!!!!! Error';
+  const raw = order.shippingAddress.phone || order.phone;
+  return normalisePhone(raw) ?? raw ?? '!!!!! Error';
 }
 
 type LineItem = OrderResponse['nodes'][number]['lineItems']['nodes'][number];
