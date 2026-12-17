@@ -29,9 +29,13 @@ function getStoreName(orderNumber: string) {
 }
 
 // Opens the customer's Viber chat with the text typed in the box; the manager presses Enter.
+// The admin refuses viber:// links ("Unknown URL scheme"), so this goes through the
+// automations worker's /viber page, which hands off to viber://chat?number=...&draft=...
+// Phone and text sit in the #hash, which is never sent to the server.
 // phone is 380XXXXXXXXX from validateAndFormatPhoneNumber
+const VIBER_HANDOFF_URL = 'https://informatica-automations.informatica5305.workers.dev/viber';
 function viberUrl(phone: string, text: string) {
-  return `viber://chat?number=%2B${phone}&draft=${encodeURIComponent(text)}`;
+  return `${VIBER_HANDOFF_URL}#n=${phone}&t=${encodeURIComponent(text)}`;
 }
 
 // 380957915697 -> +380 95 791 56 97
@@ -139,7 +143,7 @@ function App() {
               <s-text type='strong'>{formatPhone(customerPhone)}</s-text>
               {orderDetails && (
                 <s-text color='subdued'>
-                  Замовлення {orderDetails.orderNumber} · {orderDetails.total} ₴
+                  Замовлення {orderDetails.orderNumber} · {Number(orderDetails.total)} ₴
                 </s-text>
               )}
             </s-stack>
