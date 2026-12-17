@@ -28,6 +28,18 @@ function getStoreName(orderNumber: string) {
   return 'informatica.com.ua';
 }
 
+// Opens the customer's Viber chat with the text typed in the box; the manager presses Enter.
+// phone is 380XXXXXXXXX from validateAndFormatPhoneNumber
+function viberUrl(phone: string, text: string) {
+  return `viber://chat?number=%2B${phone}&draft=${encodeURIComponent(text)}`;
+}
+
+// 380957915697 -> +380 95 791 56 97
+function formatPhone(phone: string) {
+  const m = phone.match(/^380(\d{2})(\d{3})(\d{2})(\d{2})$/);
+  return m ? `+380 ${m[1]} ${m[2]} ${m[3]} ${m[4]}` : phone;
+}
+
 function App() {
   const { data } = shopify;
   const [status, setStatus] = useState('Loading...');
@@ -36,6 +48,7 @@ function App() {
   const [sentText, setSentText] = useState('');
   const [customerPhone, setCustomerPhone] = useState<string>('');
   const [orderDetails, setOrderDetails] = useState<any>(null);
+  const [pendingId, setPendingId] = useState<string | null>(null);
   const orderId = data?.selected[0]?.id;
 
   useEffect(() => {
@@ -76,6 +89,7 @@ function App() {
   }, [orderId]);
 
   const handleSendSms = async (smsText: string) => {
+    setPendingId(null);
     setLoading(true);
     setStatus('Sending SMS...');
     try {
@@ -108,61 +122,118 @@ function App() {
     return `Доброго дня! Це магазин ${getStoreName(orderNumber)} щодо вашого замовлення ${`${orderNumber} `}на товар "${productName}"`;
   };
 
+  const canSendSms = !loading && status === 'Ready to send SMS';
+  const greeting = generateContextMessage();
+
+  // The block writes `Success: SMS sent "<text>"` into the order note, so the note holds the last SMS only
+  const isLastSent = (text: string) =>
+    sentText === text ||
+    (!sentText && (orderDetails?.note || '').startsWith(`Success: SMS sent "${text}"`));
+
   return (
     <s-admin-block>
-      <s-stack gap='large'>
-        <s-text>
-          {customerPhone
-            ? `Телефон клієнта:: ${customerPhone}`
-            : 'Телефон клієнта не знайдено'}
-        </s-text>
-
-        {customerPhone && (
-          <s-stack gap='base'>
-            <s-stack direction='inline' gap='base'>
-              <s-link
-                href={`https://msng.link/o/?${customerPhone}=vi`}
-                target='_blank'
-                tone='auto'
-              >
-                Viber
-              </s-link>
+      <s-stack gap='base'>
+        {customerPhone ? (
+          <s-grid gridTemplateColumns='1fr auto' alignItems='center' gap='base'>
+            <s-stack gap='small-200'>
+              <s-text type='strong'>{formatPhone(customerPhone)}</s-text>
+              {orderDetails && (
+                <s-text color='subdued'>
+                  Замовлення {orderDetails.orderNumber} · {orderDetails.total} ₴
+                </s-text>
+              )}
             </s-stack>
-            <s-text>Текст: "{generateContextMessage()}"</s-text>
+            <s-button href={viberUrl(customerPhone, greeting)} target='_blank'>
+              Viber: привітання
+            </s-button>
+          </s-grid>
+        ) : (
+          <s-text>Телефон клієнта не знайдено</s-text>
+        )}
+
+        {customerPhone && greeting && (
+          <s-paragraph color='subdued' lineClamp={2}>
+            «{greeting}»
+          </s-paragraph>
+        )}
+
+        {smsTemplates.length > 0 && (
+          <s-stack gap='small-200'>
+            <s-text type='strong'>Шаблони</s-text>
+            {smsTemplates.map((template) => (
+              <s-stack key={template.id} gap='small-200'>
+                <s-divider />
+                <s-grid gridTemplateColumns='1fr auto' alignItems='center' gap='base' paddingBlock='small-200'>
+                  <s-stack gap='small-400'>
+                    <s-stack direction='inline' gap='small-200' alignItems='center'>
+                      <s-text type='strong'>{template.title}</s-text>
+                      {isLastSent(template.smsTextReplaced) && (
+                        <s-badge tone='info' icon='check-circle'>
+                          Останнє надіслане SMS
+                        </s-badge>
+                      )}
+                    </s-stack>
+                    <s-paragraph color='subdued' lineClamp={2}>
+                      {template.smsTextReplaced}
+                    </s-paragraph>
+                  </s-stack>
+                  {customerPhone && (
+                    <s-stack direction='inline' gap='small-200'>
+                      <s-button
+                        onClick={() => setPendingId(template.id)}
+                        disabled={!canSendSms}
+                      >
+                        SMS
+                      </s-button>
+                      <s-button
+                        variant='primary'
+                        href={viberUrl(customerPhone, template.smsTextReplaced)}
+                        target='_blank'
+                      >
+                        Viber
+                      </s-button>
+                    </s-stack>
+                  )}
+                </s-grid>
+
+                {pendingId === template.id && (
+                  <s-box background='subdued' padding='base' borderRadius='base'>
+                    <s-stack gap='small-200'>
+                      <s-text type='strong'>
+                        Надіслати SMS «{template.title}» на {formatPhone(customerPhone)}?
+                      </s-text>
+                      <s-paragraph>{template.smsTextReplaced}</s-paragraph>
+                      <s-stack direction='inline' gap='small-200'>
+                        <s-button
+                          variant='primary'
+                          onClick={() => handleSendSms(template.smsTextReplaced)}
+                          disabled={!canSendSms}
+                        >
+                          Надіслати
+                        </s-button>
+                        <s-button onClick={() => setPendingId(null)}>Скасувати</s-button>
+                      </s-stack>
+                    </s-stack>
+                  </s-box>
+                )}
+              </s-stack>
+            ))}
           </s-stack>
         )}
 
-        <s-stack direction='inline' justifyContent='center' alignItems='center' gap='large'>
-          {smsTemplates.map((template) => (
-            <s-button
-              key={template.id}
-              onClick={() => handleSendSms(template.smsTextReplaced)}
-              disabled={loading || status !== 'Ready to send SMS'}
-              variant='primary'
-              tone='auto'
-            >
-              {template.title}
-            </s-button>
-          ))}
-        </s-stack>
-
-        <s-stack>
-          <s-stack direction='inline'>
-            {loading && <s-spinner />}
-            <s-badge
-              tone={
-                status.startsWith('Success')
-                  ? 'success'
-                  : status.startsWith('Error')
-                  ? 'critical'
-                  : undefined
-              }
-              size='base'
-            >
-              {status.slice(0, 90)}
-            </s-badge>
-          </s-stack>
-          {sentText && <s-text>Надіслано: "{sentText}"</s-text>}
+        <s-stack direction='inline' gap='small-200' alignItems='center'>
+          {loading && <s-spinner />}
+          <s-badge
+            tone={
+              status.startsWith('Success')
+                ? 'info'
+                : status.startsWith('Error')
+                ? 'critical'
+                : undefined
+            }
+          >
+            {status.slice(0, 90)}
+          </s-badge>
         </s-stack>
       </s-stack>
     </s-admin-block>

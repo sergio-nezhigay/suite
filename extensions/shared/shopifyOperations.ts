@@ -46,6 +46,7 @@ export type OrderDetails = {
   address: string | null;
   zip: string | null;
   paymentMethod: string | null;
+  note: string | null;
   lineItems?: {
     title: string;
     unfulfilledQuantity: number;
@@ -77,6 +78,7 @@ export async function getOrderInfo(orderId: string): Promise<OrderInfo> {
     query Order($id: ID!) {
       order(id: $id) {
         name
+        note
         phone
         email
         clientIp
@@ -132,6 +134,7 @@ export async function getOrderInfo(orderId: string): Promise<OrderInfo> {
     order: {
       tags: string[];
       name: string;
+      note: string | null;
       clientIp: string;
       phone: string | null;
       email: string | null;
@@ -175,6 +178,7 @@ export async function getOrderInfo(orderId: string): Promise<OrderInfo> {
     const {
       tags,
       name,
+      note,
       email,
       phone,
       currentSubtotalPriceSet,
@@ -215,6 +219,7 @@ export async function getOrderInfo(orderId: string): Promise<OrderInfo> {
         address: shippingAddress?.address1,
         zip,
         paymentMethod: paymentMethod?.value,
+        note: note || null,
         lineItems: lineItems?.nodes || [],
       };
       return {
