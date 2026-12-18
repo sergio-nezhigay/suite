@@ -17,5 +17,6 @@ export const schema: GadgetModel = {
       validations: { required: true },
       storageKey: "vQz2i0tpn1jm",
     },
+    viberText: { type: "string", storageKey: "JsT3-qBeV0QH" },
   },
 };

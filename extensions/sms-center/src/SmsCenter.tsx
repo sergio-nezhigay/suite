@@ -61,13 +61,19 @@ function App() {
         const orderInfo = await getOrderInfo(orderId);
         const orderDetails = orderInfo?.orderDetails;
         const results = await fetchSmsTemplates();
+        const orderNumber = orderDetails?.orderNumber || '';
+        const placeholders = {
+          // "520.0" -> "520"; "520.50" stays as is
+          orderTotal: String(orderDetails?.total || '').replace(/\.0+$/, ''),
+          orderNumber,
+          storeLink: getStoreLink(orderNumber),
+          storeName: getStoreName(orderNumber),
+        };
         const resultsProcessed = results.map((res) => ({
           ...res,
-          smsTextReplaced: replacePlaceholders(res.smsText, {
-            orderTotal: orderDetails?.total || '',
-            orderNumber: orderDetails?.orderNumber || '',
-            storeLink: getStoreLink(orderDetails?.orderNumber || ''),
-          }),
+          smsTextReplaced: replacePlaceholders(res.smsText, placeholders),
+          // Ukrainian Viber text; falls back to the Latin SMS text when empty
+          viberTextReplaced: replacePlaceholders(res.viberText || res.smsText, placeholders),
         }));
         setSmsTemplates(resultsProcessed);
         setOrderDetails(orderDetails);
@@ -191,7 +197,7 @@ function App() {
                       </s-button>
                       <s-button
                         variant='primary'
-                        href={viberUrl(customerPhone, template.smsTextReplaced)}
+                        href={viberUrl(customerPhone, template.viberTextReplaced)}
                         target='_blank'
                       >
                         Viber

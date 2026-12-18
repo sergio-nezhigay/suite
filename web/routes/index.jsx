@@ -22,6 +22,11 @@ export default function () {
                 {'{{orderTotal}}'} UAH."
               </em>
             </Text>
+            <Text as='p'>
+              <strong>Viber text</strong> (optional, Ukrainian, same
+              placeholders plus <strong>{'{{storeName}}'}</strong>) is sent by
+              the Viber button; empty → SMS text.
+            </Text>
           </Card>
         </Layout.Section>
         <Layout.Section>
@@ -41,7 +46,7 @@ export default function () {
 
             <AutoTable
               model={api.smsTemplates}
-              columns={['title', 'smsText']}
+              columns={['title', 'smsText', 'viberText']}
             />
           </Card>
         </Layout.Section>
