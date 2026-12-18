@@ -226,16 +226,6 @@ export const permissions: GadgetPermissions = {
     },
     unauthenticated: {
       storageKey: "unauthenticated",
-      models: {
-        smsTemplates: {
-          read: true,
-          actions: {
-            create: true,
-            delete: true,
-            update: true,
-          },
-        },
-      },
     },
     "Role A": {
       storageKey: "DmAj5tWOkOKQ",
