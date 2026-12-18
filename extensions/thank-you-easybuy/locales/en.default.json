@@ -14,7 +14,7 @@
   },
   "prepay": {
     "heading": "Payment by bank transfer",
-    "body": "We send the payment details by SMS or Viber. If you chose bank transfer at checkout, they are also shown below on this page. If you have already paid, there is nothing else to do."
+    "body": "Please pay using the details our manager sent you (SMS or Viber). If you have already paid, there is nothing else to do."
   },
   "cancelled": {
     "heading": "Order cancelled",
