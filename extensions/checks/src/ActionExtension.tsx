@@ -10,9 +10,6 @@ export default async () => {
   render(<App />, document.body);
 };
 
-// Only items we ship ourselves go on the fiscal check (SKU like '2043^ЩУ')
-const OUR_CODE = 'ЩУ';
-
 interface LineItem {
   id: string;
   title: string;
@@ -40,11 +37,11 @@ interface Order {
   };
 }
 
-// Order split into what goes on the check and what stays out
+// Order with the items the manager left ticked for the check
 interface PreparedOrder {
   order: Order;
+  items: LineItem[];
   checkItems: LineItem[];
-  otherItems: LineItem[];
   trackingNumber: string | null;
   skipReason: string | null;
   total: number;
@@ -97,36 +94,34 @@ const getPaymentMethod = (metafields: Order['metafields']) => {
   return (field?.value || 'Не вказано').split(' ')[0];
 };
 
-function prepareOrder(order: Order): PreparedOrder {
-  const checkItems: LineItem[] = [];
-  const otherItems: LineItem[] = [];
-  for (const item of order.lineItems.nodes) {
-    if (item.currentQuantity <= 0) continue;
-    (supplierCode(itemSku(item)) === OUR_CODE ? checkItems : otherItems).push(item);
-  }
+function prepareOrder(order: Order, excluded: Set<string>): PreparedOrder {
+  const items = order.lineItems.nodes.filter((item) => item.currentQuantity > 0);
+  const checkItems = items.filter((item) => !excluded.has(item.id));
 
-  // ТТН of the parcel that holds our items, never another supplier's parcel
-  const ourIds = new Set(checkItems.map((item) => item.id));
-  const ourFulfillment = order.fulfillments.find(
+  // ТТН of the parcel that holds a ticked item, never a parcel with only unticked ones
+  const tickedIds = new Set(checkItems.map((item) => item.id));
+  const fulfillment = order.fulfillments.find(
     (f) =>
       f.trackingInfo?.[0]?.number &&
-      f.fulfillmentLineItems.nodes.some((n) => ourIds.has(n.lineItem.id))
+      f.fulfillmentLineItems.nodes.some((n) => tickedIds.has(n.lineItem.id))
   );
-  const trackingNumber = ourFulfillment?.trackingInfo[0].number || null;
+  const trackingNumber = fulfillment?.trackingInfo[0].number || null;
 
   const skipReason =
-    checkItems.length === 0
-      ? `Немає товарів ${OUR_CODE}`
-      : !trackingNumber
-        ? `Немає ТТН на посилці ${OUR_CODE}`
-        : null;
+    items.length === 0
+      ? 'Немає товарів'
+      : checkItems.length === 0
+        ? 'Усі товари зняті'
+        : !trackingNumber
+          ? 'Немає ТТН'
+          : null;
 
   const total = checkItems.reduce(
     (sum, item) => sum + Number(linePrice(item)) * item.currentQuantity,
     0
   );
 
-  return { order, checkItems, otherItems, trackingNumber, skipReason, total };
+  return { order, items, checkItems, trackingNumber, skipReason, total };
 }
 
 const ORDERS_QUERY = `query GetOrders($ids: [ID!]!) {
@@ -159,7 +154,9 @@ const ORDERS_QUERY = `query GetOrders($ids: [ID!]!) {
 
 function App() {
   const { data } = shopify;
-  const [prepared, setPrepared] = useState<PreparedOrder[]>([]);
+  const [orders, setOrders] = useState<Order[]>([]);
+  // Line item ids the manager unticked; everything else goes on the check
+  const [excluded, setExcluded] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
   const [processing, setProcessing] = useState(false);
   const [receiptResults, setReceiptResults] = useState<ReceiptResult[]>([]);
@@ -179,29 +176,47 @@ function App() {
           ids: selectedIds,
         });
         if (res.errors) console.error('GraphQL errors:', res.errors);
-        const orders = (res.data?.nodes || []).filter((o): o is Order => !!o);
-        setPrepared(orders.map(prepareOrder));
+        setOrders((res.data?.nodes || []).filter((o): o is Order => !!o));
       } catch (error) {
         console.error('Error fetching orders:', error);
-        setPrepared([]);
+        setOrders([]);
       } finally {
         setLoading(false);
       }
     })();
   }, [selectedIds.join(',')]);
 
-  const toSend = useMemo(() => prepared.filter((p) => !p.skipReason), [prepared]);
+  const prepared = useMemo(
+    () => orders.map((order) => prepareOrder(order, excluded)),
+    [orders, excluded]
+  );
+  const toSend = prepared.filter((p) => !p.skipReason);
   const sendTotal = toSend.reduce((sum, p) => sum + p.total, 0);
 
-  // Check names per line item id, computed by the backend (only for items on the check)
+  const toggleItem = (id: string) =>
+    setExcluded((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+
+  // Check names per line item id, computed by the backend for the ticked items only:
+  // names avoid repeats within a check, so they depend on what else is on it
   useEffect(() => {
-    if (toSend.length === 0) return;
+    const withItems = prepared.filter((p) => p.checkItems.length > 0);
+    if (withItems.length === 0) {
+      setNamesLoading(false);
+      return;
+    }
+    // Quick ticking starts several requests: only the latest may update the preview
+    let stale = false;
     setNamesLoading(true);
     fetch('/receiptNames', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        orders: toSend.map((p) => ({
+        orders: withItems.map((p) => ({
           id: p.order.id,
           lineItems: p.checkItems.map((item) => ({
             id: item.id,
@@ -212,10 +227,17 @@ function App() {
       }),
     })
       .then((r) => (r.ok ? r.json() : { names: {} }))
-      .then((d) => setReceiptNames(d.names || {}))
+      .then((d) => {
+        if (!stale) setReceiptNames(d.names || {});
+      })
       .catch((error) => console.error('Error fetching receipt names:', error))
-      .finally(() => setNamesLoading(false));
-  }, [toSend]);
+      .finally(() => {
+        if (!stale) setNamesLoading(false);
+      });
+    return () => {
+      stale = true;
+    };
+  }, [prepared]);
 
   const handleProcessChecks = async () => {
     setProcessing(true);
@@ -312,7 +334,7 @@ function App() {
               </s-banner>
             )}
 
-            {p.checkItems.length > 0 && (
+            {p.items.length > 0 && (
               <s-stack direction='block' gap='small-200'>
                 <s-grid gridTemplateColumns={lineItemColumns}>
                   <s-text color='subdued'>Товар</s-text>
@@ -320,29 +342,36 @@ function App() {
                   <s-text color='subdued'>К-сть</s-text>
                   <s-text color='subdued'>Ціна</s-text>
                 </s-grid>
-                {p.checkItems.map((item) => {
+                {p.items.map((item) => {
+                  const ticked = !excluded.has(item.id);
+                  const tone = ticked ? undefined : 'subdued';
+                  const code = supplierCode(itemSku(item));
+                  const name = `${truncate(item.title)}${code ? ` · ${code}` : ''}`;
                   const original = formatPrice(item.originalUnitPriceSet.shopMoney.amount);
                   const price = linePrice(item);
                   return (
                     <s-grid key={item.id} gridTemplateColumns={lineItemColumns} alignItems='start'>
-                      <s-text>{truncate(item.title)}</s-text>
-                      <s-text>{receiptNames[item.id] || '…'}</s-text>
-                      <s-text>{item.currentQuantity}</s-text>
-                      <s-text>{original !== price ? `було ${original} → ${price}` : price}</s-text>
+                      {/* One-product orders: no tick box, skip by not selecting the order */}
+                      {p.items.length > 1 ? (
+                        <s-checkbox
+                          label={name}
+                          checked={ticked}
+                          disabled={processing || done}
+                          onChange={() => toggleItem(item.id)}
+                        />
+                      ) : (
+                        <s-text>{name}</s-text>
+                      )}
+                      <s-text color={tone}>{ticked ? receiptNames[item.id] || '…' : '—'}</s-text>
+                      <s-text color={tone}>{item.currentQuantity}</s-text>
+                      <s-text color={tone}>
+                        {original !== price ? `було ${original} → ${price}` : price}
+                      </s-text>
                     </s-grid>
                   );
                 })}
-                <s-text type='strong'>Сума чека: {p.total} ₴</s-text>
+                {p.checkItems.length > 0 && <s-text type='strong'>Сума чека: {p.total} ₴</s-text>}
               </s-stack>
-            )}
-
-            {p.otherItems.length > 0 && (
-              <s-text color='subdued'>
-                Не в чеку (інший постачальник):{' '}
-                {p.otherItems
-                  .map((item) => `${truncate(item.title, 30)} (${supplierCode(itemSku(item)) || '—'})`)
-                  .join(' · ')}
-              </s-text>
             )}
 
             {index < prepared.length - 1 && <s-divider />}
